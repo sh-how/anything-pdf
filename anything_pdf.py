@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.9"
-# dependencies = ["pypdf", "textual>=0.60"]
+# dependencies = ["pypdf", "textual>=0.60", "pillow"]
 # ///
-"""PDF Merger - a full-screen terminal app. Drag PDFs in, arrange them, press Enter.
+"""Anything PDF - a full-screen terminal app. Drag PDFs and images in, arrange them, press Enter.
 
-Run:  python merge_pdfs.py      (installs what it needs on first run)
+Run:  python anything_pdf.py      (installs what it needs on first run)
 """
+import io
 import os
 import shlex
+import struct
 import subprocess
 import sys
 from urllib.parse import unquote, urlparse
 
 try:
+    from PIL import Image, ImageOps
     from pypdf import PdfReader, PdfWriter
     from textual import events
     from textual.app import App, ComposeResult
@@ -22,13 +25,13 @@ try:
     from textual.screen import ModalScreen
     from textual.widgets import Button, DataTable, Footer, Input, Label, Static
 except ImportError:
-    if os.environ.get("PDF_MERGER_SETUP"):
-        sys.exit("Setup failed. Run:  pip install pypdf textual")
+    if os.environ.get("ANYTHING_PDF_SETUP"):
+        sys.exit("Setup failed. Run:  pip install pypdf textual pillow")
     print("First run: setting up (this takes a few seconds)...")
-    base = [sys.executable, "-m", "pip", "install", "--quiet", "pypdf", "textual"]
+    base = [sys.executable, "-m", "pip", "install", "--quiet", "pypdf", "textual", "pillow"]
     if subprocess.call(base) != 0 and subprocess.call(base + ["--user", "--break-system-packages"]) != 0:
-        sys.exit("Setup failed. Run:  pip install pypdf textual")
-    os.environ["PDF_MERGER_SETUP"] = "1"
+        sys.exit("Setup failed. Run:  pip install pypdf textual pillow")
+    os.environ["ANYTHING_PDF_SETUP"] = "1"
     sys.exit(subprocess.call([sys.executable] + sys.argv))
 
 
@@ -60,7 +63,7 @@ def parse_dropped(text):
 
 
 def free_name(path):
-    """Never overwrite: merged.pdf -> merged (2).pdf -> merged (3).pdf ..."""
+    """Never overwrite: output.pdf -> output (2).pdf -> output (3).pdf ..."""
     stem, ext = os.path.splitext(path)
     n, out = 2, path
     while os.path.exists(out):
@@ -69,19 +72,152 @@ def free_name(path):
     return out
 
 
+IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp")
+# How to draw a JPEG for each EXIF orientation (a camera held sideways, a mirrored selfie...) so it shows upright.
+# Each row is a PDF drawing matrix; the first, third and fifth numbers are in page widths, the others in page heights.
+UPRIGHT = {1: (1, 0, 0, 1, 0, 0), 2: (-1, 0, 0, 1, 1, 0), 3: (-1, 0, 0, -1, 1, 1), 4: (1, 0, 0, -1, 0, 1),
+           5: (0, -1, -1, 0, 1, 1), 6: (0, -1, 1, 0, 0, 1), 7: (0, 1, 1, 0, 0, 0), 8: (0, 1, -1, 0, 1, 0)}
+LARGEST_PAGE = (612.0, 842.0)  # points; images bigger than this are scaled down to fit (holds Letter and A4)
+
+
+def is_image(path):
+    return path.lower().endswith(IMAGE_TYPES)
+
+
+def frame_count(image):
+    """Multi-page TIFFs give one page per frame; anything else is a single page."""
+    return getattr(image, "n_frames", 1) if image.format == "TIFF" else 1
+
+
+def count_pages(path):
+    if is_image(path):
+        try:
+            with Image.open(path) as image:
+                return frame_count(image)
+        except Exception:
+            raise ValueError("not a readable image") from None
+    try:
+        return len(PdfReader(path).pages)
+    except Exception:
+        if path.lower().endswith(".pdf"):
+            raise
+        raise ValueError("not a PDF or a supported image") from None
+
+
+def open_pdf(path):
+    """A reader for a PDF, or for an image converted to a PDF in memory."""
+    return PdfReader(io.BytesIO(image_to_pdf(path)) if is_image(path) else path)
+
+
+def page_size(width, height, dpi):
+    """Page size in points: the image at its own resolution, scaled down if it would not fit on paper."""
+    try:
+        dpi_x, dpi_y = (float(d) if 50 <= float(d) <= 5000 else 96.0 for d in dpi)
+    except (TypeError, ValueError, ZeroDivisionError):
+        dpi_x = dpi_y = 96.0
+    width, height = width * 72 / dpi_x, height * 72 / dpi_y
+    short, long = LARGEST_PAGE
+    scale = min(1.0, long / max(width, height), short / min(width, height))
+    return width * scale, height * scale
+
+
+def jpeg_stream(image, path):
+    """A JPEG goes into the PDF byte for byte when possible, so it is not compressed a second time."""
+    orientation = image.getexif().get(0x0112, 1)
+    if image.format == "JPEG" and image.mode in ("L", "RGB"):
+        with open(path, "rb") as handle:
+            data = handle.read()
+    else:  # CMYK or multi-picture JPEGs: redraw upright and save again at high quality
+        image, orientation = ImageOps.exif_transpose(image).convert("RGB"), 1
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=95, subsampling=0)
+        data = buffer.getvalue()
+    space = "/DeviceGray" if image.mode == "L" else "/DeviceRGB"
+    header = f"/Width {image.width} /Height {image.height} /ColorSpace {space} /BitsPerComponent 8 /Filter /DCTDecode"
+    return image.size, orientation, header, data
+
+
+def png_stream(image):
+    """Any other image is stored the way a PNG stores it, which is lossless."""
+    image = ImageOps.exif_transpose(image)
+    if image.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in image.info:
+        image = image.convert("RGBA")
+        image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image).convert("RGB")
+    elif image.mode not in ("1", "L", "P", "RGB", "I;16"):
+        image = image.convert("RGB")
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    png, pos, data, palette = buffer.getvalue(), 8, b"", b""
+    while pos < len(png):  # a PNG is a signature followed by chunks: length, type, data, checksum
+        length, kind = struct.unpack(">I4s", png[pos:pos + 8])
+        chunk = png[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            width, height, bits, color_type = struct.unpack(">IIBB", chunk[:10])
+        elif kind == b"PLTE":
+            palette = chunk
+        elif kind == b"IDAT":
+            data += chunk
+        pos += 12 + length
+    colors = 3 if color_type == 2 else 1
+    space = {0: "/DeviceGray", 2: "/DeviceRGB"}.get(color_type) or \
+        f"[/Indexed /DeviceRGB {len(palette) // 3 - 1} <{palette.hex()}>]"
+    header = (f"/Width {width} /Height {height} /ColorSpace {space} /BitsPerComponent {bits} /Filter /FlateDecode "
+              f"/DecodeParms << /Predictor 15 /Colors {colors} /BitsPerComponent {bits} /Columns {width} >>")
+    return image.size, 1, header, data
+
+
+def image_to_pdf(path):
+    """Convert an image file to a PDF (as bytes) with one page per frame, keeping every pixel as it is."""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]  # PDF objects, numbered from 1
+    kids = []
+    with Image.open(path) as image:
+        for frame in range(frame_count(image)):
+            image.seek(frame)
+            dpi = image.info.get("dpi")
+            if image.format in ("JPEG", "MPO"):
+                (width, height), orientation, header, data = jpeg_stream(image, path)
+            else:
+                (width, height), orientation, header, data = png_stream(image)
+            if orientation in (5, 6, 7, 8):  # stored on its side: size the page for the way it will be seen
+                width, height, dpi = height, width, dpi[::-1] if dpi else None
+            size = page_size(width, height, dpi)
+            matrix = " ".join(f"{unit * size[i % 2]:.2f}" for i, unit in enumerate(UPRIGHT.get(orientation, UPRIGHT[1])))
+            number = len(objects) + 1
+            kids.append(f"{number} 0 R")
+            draw = f"q {matrix} cm /Im Do Q".encode()
+            objects += [
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {size[0]:.2f} {size[1]:.2f}] "
+                f"/Resources << /XObject << /Im {number + 2} 0 R >> >> /Contents {number + 1} 0 R >>".encode(),
+                b"<< /Length %d >>\nstream\n%s\nendstream" % (len(draw), draw),
+                f"<< /Type /XObject /Subtype /Image {header} /Length {len(data)} >>\nstream\n".encode()
+                + data + b"\nendstream",
+            ]
+    objects[1] = f"<< /Type /Pages /Count {len(kids)} /Kids [{' '.join(kids)}] >>".encode()
+    out, offsets = bytearray(b"%PDF-1.5\n"), []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    start = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, start)
+    return bytes(out)
+
+
 class NameScreen(ModalScreen):
     """Asks what to call the merged file."""
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, folder):
+    def __init__(self, folder, suggested="output.pdf"):
         super().__init__()
         self.folder = folder
+        self.suggested = suggested
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Label("Name the merged file", id="dialog-title")
-            yield Input(value="merged.pdf", id="name")
+            yield Label("Name the new PDF", id="dialog-title")
+            yield Input(value=self.suggested, id="name")
             yield Label(f"Saves to {self.folder}", id="dialog-hint")
             with Horizontal(id="dialog-buttons"):
                 yield Button("Merge", variant="success", id="ok")
@@ -102,8 +238,8 @@ class NameScreen(ModalScreen):
         self.dismiss(None)
 
 
-class PdfMerger(App):
-    TITLE = "PDF Merger"
+class AnythingPdf(App):
+    TITLE = "Anything PDF"
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     Screen { align: center top; }
@@ -142,10 +278,10 @@ class PdfMerger(App):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
-            yield Static("PDF Merger", id="title")
-            yield Static("Combine PDFs into one file, top to bottom.", id="subtitle")
+            yield Static("Anything PDF", id="title")
+            yield Static("Combine PDFs and images into one PDF, top to bottom.", id="subtitle")
             yield Static(
-                "[b]Drag PDF files into this window[/b]\n\n"
+                "[b]Drag PDFs or images into this window[/b]\n\n"
                 "Drop one at a time or several together.\nThey are merged in the order shown.",
                 id="drop",
             )
@@ -178,7 +314,7 @@ class PdfMerger(App):
             try:
                 if not os.path.isfile(path):
                     raise ValueError("file not found")
-                self.files.append((os.path.abspath(path), len(PdfReader(path).pages)))
+                self.files.append((os.path.abspath(path), count_pages(path)))
                 added += 1
             except Exception as error:
                 skipped.append(f"{os.path.basename(path) or path} ({error})")
@@ -202,11 +338,16 @@ class PdfMerger(App):
             table.move_cursor(row=max(0, min(keep, len(self.files) - 1)))
             table.focus()
         total = sum(p for _, p in self.files)
-        summary = f"[dim]{len(self.files)} files, {total} pages. Drag in more any time.[/]" if has else ""
+        summary = (f"[dim]{len(self.files)} file{'s' if len(self.files) != 1 else ''}, "
+                   f"{total} page{'s' if total != 1 else ''}. Drag in more any time.[/]") if has else ""
         self.query_one("#status").update(message or summary)
         for name in ("up", "down", "remove", "clear"):
             self.query_one(f"#{name}").disabled = not has
-        self.query_one("#merge").disabled = len(self.files) < 2
+        self.query_one("#merge").disabled = not self.ready()
+
+    def ready(self):
+        """Two or more files can be merged; a single image can be converted on its own."""
+        return len(self.files) > 1 or (len(self.files) == 1 and is_image(self.files[0][0]))
 
     @staticmethod
     def short(folder):
@@ -241,32 +382,37 @@ class PdfMerger(App):
         self.show()
 
     def action_merge(self):
-        if len(self.files) < 2:
-            self.show("[yellow]Add at least two PDFs to merge.[/]")
+        if not self.ready():
+            self.show("[yellow]Add at least two files to merge, or one image to convert.[/]")
             return
-        folder = os.path.dirname(self.files[0][0])
-        self.push_screen(NameScreen(folder), lambda name: self.finish(folder, name))
+        first = self.files[0][0]
+        folder = os.path.dirname(first)
+        suggested = "output.pdf" if len(self.files) > 1 else os.path.splitext(os.path.basename(first))[0] + ".pdf"
+        self.push_screen(NameScreen(folder, suggested), lambda name: self.finish(folder, name))
 
     def finish(self, folder, name):
         if name is None:
             return
-        name = os.path.basename(name.strip().strip("'\"")) or "merged.pdf"
+        name = os.path.basename(name.strip().strip("'\"")) or "output.pdf"
         if not name.lower().endswith(".pdf"):
             name += ".pdf"
         out = free_name(os.path.join(folder, name))
+        current = ""
         try:
             writer = PdfWriter()
             for path, _ in self.files:
-                for page in PdfReader(path).pages:
+                current = os.path.basename(path) + ": "
+                for page in open_pdf(path).pages:
                     writer.add_page(page)
+            current = ""
             with open(out, "wb") as handle:
                 writer.write(handle)
         except Exception as error:
-            self.show(f"[red]Merge failed: {error}[/]")
+            self.show(f"[red]Merge failed: {current}{error}[/]")
             return
         pages = len(writer.pages)
         self.files, self.last_saved = [], out
-        self.show(f"[green]✓ Saved {pages} pages to {self.short(out)}[/]\n[dim]Press o to open its folder, or drag in more PDFs.[/]")
+        self.show(f"[green]✓ Saved {pages} page{'s' if pages != 1 else ''} to {self.short(out)}[/]\n[dim]Press o to open its folder, or drag in more files.[/]")
 
     def action_open_folder(self):
         if not self.last_saved:
@@ -283,4 +429,4 @@ class PdfMerger(App):
 
 
 if __name__ == "__main__":
-    PdfMerger(sys.argv[1:]).run()
+    AnythingPdf(sys.argv[1:]).run()
