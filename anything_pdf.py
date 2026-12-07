@@ -3,7 +3,8 @@
 # requires-python = ">=3.9"
 # dependencies = ["pypdf", "textual>=0.60", "pillow"]
 # ///
-"""Anything PDF - a full-screen terminal app. Drag PDFs and images in, arrange them, press Enter.
+"""Anything PDF - a full-screen terminal app. Drag PDFs and images in, then merge them into one PDF
+or convert each image to a PDF of its own.
 
 Run:  python anything_pdf.py      (installs what it needs on first run)
 """
@@ -107,6 +108,20 @@ def count_pages(path):
 def open_pdf(path):
     """A reader for a PDF, or for an image converted to a PDF in memory."""
     return PdfReader(io.BytesIO(image_to_pdf(path)) if is_image(path) else path)
+
+
+def write_pdf(paths, out):
+    """Write every page of the given PDFs and images to one new PDF. Returns its page count."""
+    writer = PdfWriter()
+    for path in paths:
+        try:
+            for page in open_pdf(path).pages:
+                writer.add_page(page)
+        except Exception as error:
+            raise ValueError(f"{os.path.basename(path)}: {error}") from None
+    with open(out, "wb") as handle:
+        writer.write(handle)
+    return len(writer.pages)
 
 
 def page_size(width, height, dpi):
@@ -251,8 +266,9 @@ class AnythingPdf(App):
     #table { height: 1fr; border: round $accent; }
     #status { height: auto; min-height: 1; margin-top: 1; }
     #buttons { height: 3; margin-top: 1; }
-    #buttons Button { margin-right: 1; min-width: 12; }
-    #merge { dock: right; margin-right: 0; }
+    #buttons Button { margin-right: 1; min-width: 11; }
+    #gap { width: 1fr; }
+    #merge { margin-right: 0; }
     NameScreen { align: center middle; background: $background 60%; }
     #dialog { width: 64; height: auto; padding: 1 2; border: round $accent; background: $surface; }
     #dialog-title { text-style: bold; margin-bottom: 1; }
@@ -262,8 +278,9 @@ class AnythingPdf(App):
     """
     BINDINGS = [
         Binding("enter,m", "merge", "Merge", key_display="enter"),
-        Binding("shift+up,u", "move(-1)", "Move up", key_display="shift+↑"),
-        Binding("shift+down,d", "move(1)", "Move down", key_display="shift+↓"),
+        Binding("i", "convert", "Convert"),
+        Binding("shift+up,u", "move(-1)", "Up", key_display="shift+↑"),
+        Binding("shift+down,d", "move(1)", "Down", key_display="shift+↓"),
         Binding("delete,backspace,x", "remove", "Remove", key_display="del"),
         Binding("c", "clear", "Clear all"),
         Binding("o", "open_folder", "Open folder", show=False),
@@ -279,10 +296,11 @@ class AnythingPdf(App):
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
             yield Static("Anything PDF", id="title")
-            yield Static("Combine PDFs and images into one PDF, top to bottom.", id="subtitle")
+            yield Static("Merge PDFs and images into one PDF, or give each image a PDF of its own.", id="subtitle")
             yield Static(
                 "[b]Drag PDFs or images into this window[/b]\n\n"
-                "Drop one at a time or several together.\nThey are merged in the order shown.",
+                "Merge combines everything into one PDF, in the order shown.\n"
+                "Convert turns each image into its own PDF.",
                 id="drop",
             )
             yield DataTable(id="table", cursor_type="row", zebra_stripes=True)
@@ -292,6 +310,8 @@ class AnythingPdf(App):
                 yield Button("↓ Down", id="down")
                 yield Button("Remove", id="remove", variant="error")
                 yield Button("Clear all", id="clear")
+                yield Static(id="gap")
+                yield Button("Convert", id="convert", variant="primary")
                 yield Button("Merge", id="merge", variant="success")
         yield Footer()
 
@@ -343,11 +363,15 @@ class AnythingPdf(App):
         self.query_one("#status").update(message or summary)
         for name in ("up", "down", "remove", "clear"):
             self.query_one(f"#{name}").disabled = not has
+        self.query_one("#convert").disabled = not self.images()
         self.query_one("#merge").disabled = not self.ready()
 
     def ready(self):
-        """Two or more files can be merged; a single image can be converted on its own."""
-        return len(self.files) > 1 or (len(self.files) == 1 and is_image(self.files[0][0]))
+        """Two or more files can be merged; a single image can be saved as a PDF on its own."""
+        return len(self.files) > 1 or len(self.images()) == 1
+
+    def images(self):
+        return [path for path, _ in self.files if is_image(path)]
 
     @staticmethod
     def short(folder):
@@ -357,7 +381,8 @@ class AnythingPdf(App):
     # ---- actions ----
     def on_button_pressed(self, event):
         actions = {"up": lambda: self.action_move(-1), "down": lambda: self.action_move(1),
-                   "remove": self.action_remove, "clear": self.action_clear, "merge": self.action_merge}
+                   "remove": self.action_remove, "clear": self.action_clear,
+                   "convert": self.action_convert, "merge": self.action_merge}
         if event.button.id in actions:
             actions[event.button.id]()
 
@@ -383,7 +408,7 @@ class AnythingPdf(App):
 
     def action_merge(self):
         if not self.ready():
-            self.show("[yellow]Add at least two files to merge, or one image to convert.[/]")
+            self.show("[yellow]Add at least two files to merge.[/]")
             return
         first = self.files[0][0]
         folder = os.path.dirname(first)
@@ -397,22 +422,42 @@ class AnythingPdf(App):
         if not name.lower().endswith(".pdf"):
             name += ".pdf"
         out = free_name(os.path.join(folder, name))
-        current = ""
         try:
-            writer = PdfWriter()
-            for path, _ in self.files:
-                current = os.path.basename(path) + ": "
-                for page in open_pdf(path).pages:
-                    writer.add_page(page)
-            current = ""
-            with open(out, "wb") as handle:
-                writer.write(handle)
+            pages = write_pdf([path for path, _ in self.files], out)
         except Exception as error:
-            self.show(f"[red]Merge failed: {current}{error}[/]")
+            self.show(f"[red]Merge failed: {error}[/]")
             return
-        pages = len(writer.pages)
         self.files, self.last_saved = [], out
         self.show(f"[green]✓ Saved {pages} page{'s' if pages != 1 else ''} to {self.short(out)}[/]\n[dim]Press o to open its folder, or drag in more files.[/]")
+
+    def action_convert(self):
+        """Give every image in the list a PDF of its own, saved beside the image. PDFs in the list are left alone."""
+        if not self.images():
+            self.show("[yellow]Add an image to convert.[/]")
+            return
+        saved, failed = [], []
+        for path in self.images():
+            out = free_name(os.path.splitext(path)[0] + ".pdf")
+            try:
+                write_pdf([path], out)
+                saved.append((path, out))
+            except Exception as error:
+                failed.append(str(error))
+        done = {path for path, _ in saved}
+        self.files = [(path, pages) for path, pages in self.files if path not in done]
+        notes = []
+        if len(saved) == 1:
+            notes.append(f"[green]✓ Saved {self.short(saved[0][1])}[/]")
+        elif saved:
+            folders = {os.path.dirname(out) for _, out in saved}
+            where = f" in {self.short(folders.pop())}" if len(folders) == 1 else ", each saved beside its image"
+            notes.append(f"[green]✓ Converted {len(saved)} images to PDFs{where}[/]")
+        if failed:
+            notes.append("[red]Not converted: " + ", ".join(failed) + "[/]")
+        if saved:
+            self.last_saved = saved[0][1]
+            notes.append("[dim]Press o to open the folder, or drag in more files.[/]")
+        self.show("\n".join(notes))
 
     def action_open_folder(self):
         if not self.last_saved:

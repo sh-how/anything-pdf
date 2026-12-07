@@ -1,11 +1,12 @@
 # Anything PDF
 
-A small terminal app that combines PDFs and images into one PDF. Drag your files into the window, put them in order, press Enter.
+A small terminal app with two jobs: merge PDFs and images into one PDF, or convert each image into a PDF of its own. Drag your files into the window and press a key.
 
 ![The file list with three PDFs and a photo ready to merge](screenshots/2-list.png)
 
 - **Drag and drop** files straight from Finder or File Explorer
-- **Images too**: photos, scans and screenshots become pages, on their own or mixed in with PDFs
+- **Merge**: PDFs, photos, scans and screenshots become one PDF, in the order you choose
+- **Convert**: every image gets its own PDF, saved next to the image
 - **Keyboard or mouse**: every action has a key and a button
 - **Safe**: your original files are never changed, and existing files are never overwritten
 - **One file, no setup**: it installs what it needs the first time you run it
@@ -31,7 +32,7 @@ The first run takes a few seconds while it installs its three dependencies ([pyp
 
 If you use [uv](https://docs.astral.sh/uv/), `uv run anything_pdf.py` works with no setup at all.
 
-## How to use it
+## Merge files into one PDF
 
 ### 1. Drag your files into the window
 
@@ -57,6 +58,22 @@ The new PDF is saved in the same folder as the first file in the list. Press `o`
 
 ![Confirmation showing where the new PDF was saved](screenshots/4-done.png)
 
+## Convert images to PDFs
+
+Use this when you want one PDF per image instead of one combined file.
+
+### 1. Drag your images into the window
+
+![Three images in the list](screenshots/5-images.png)
+
+### 2. Press `i` or click Convert
+
+Each image is saved as a PDF with the same name, in the same folder as the image: `taxi-receipt.jpg` becomes `taxi-receipt.pdf`. There is nothing to name and nothing to reorder.
+
+![Confirmation that three images were converted](screenshots/6-converted.png)
+
+Any PDFs in the list are left where they are, so you can still merge them afterwards.
+
 ## Controls
 
 | Action | Key | Button |
@@ -67,14 +84,16 @@ The new PDF is saved in the same folder as the first file in the list. Press `o`
 | Move file down | `Shift+↓` or `d` | ↓ Down |
 | Remove file | `Delete` or `x` | Remove |
 | Clear the list | `c` | Clear all |
-| Merge | `Enter` or `m` | Merge |
+| Merge into one PDF | `Enter` or `m` | Merge |
+| Convert each image to its own PDF | `i` | Convert |
 | Open the output folder | `o` | |
 | Quit | `q` or `Esc` | |
 
 ## Images
 
 - Each image becomes one page. A multi-page TIFF becomes one page per image inside it.
-- To turn a single image into a PDF, drop it in and press Enter. The PDF is named after the image.
+- Merge and Convert treat images the same way; the only difference is one PDF for everything or one PDF per image.
+- A single image can also go through Merge if you want to choose the name of its PDF.
 - Images are not recompressed. A JPEG is placed in the PDF exactly as it is, and other formats are stored losslessly. The one exception is a CMYK JPEG, which is converted to RGB at high quality.
 - Photos taken with the phone held sideways come out the right way up.
 - Transparent areas become white.
@@ -83,7 +102,7 @@ The new PDF is saved in the same folder as the first file in the list. Press `o`
 
 ## Good to know
 
-- If `output.pdf` already exists, the new file is saved as `output (2).pdf`.
+- If `output.pdf` already exists, the new file is saved as `output (2).pdf`. Convert follows the same rule: `photo.pdf`, then `photo (2).pdf`.
 - Pages are copied as they are, so text and image quality are unchanged.
 - You can also pass files when starting the app: `python3 anything_pdf.py a.pdf photo.jpg`
 - Drag and drop relies on your terminal pasting the path of a dropped file, which most terminals do (Terminal and iTerm2 on macOS, Windows Terminal, GNOME Terminal). If yours does not, paste or type the file paths instead.
