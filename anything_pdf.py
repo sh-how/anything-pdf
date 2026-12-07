@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.9"
-# dependencies = ["pypdf", "textual>=0.60", "pillow"]
+# dependencies = ["pypdf>=5", "textual>=0.60", "pillow"]
 # ///
-"""Anything PDF - a full-screen terminal app. Drag PDFs and images in, then merge them into one PDF
-or convert each image to a PDF of its own.
+"""Anything PDF - a full-screen terminal app. Drag PDFs and images in, then merge them into one PDF,
+convert each image to a PDF of its own, or compress PDFs to make them smaller.
 
 Run:  python anything_pdf.py      (installs what it needs on first run)
 """
@@ -24,7 +24,9 @@ try:
     from textual.binding import Binding
     from textual.containers import Horizontal, Vertical
     from textual.screen import ModalScreen
-    from textual.widgets import Button, DataTable, Footer, Input, Label, Static
+    from textual.widgets import Button, DataTable, Footer, Input, Label, OptionList, Static
+    from textual.widgets.option_list import Option
+    from textual.worker import get_current_worker
 except ImportError:
     if os.environ.get("ANYTHING_PDF_SETUP"):
         sys.exit("Setup failed. Run:  pip install pypdf textual pillow")
@@ -122,6 +124,76 @@ def write_pdf(paths, out):
     with open(out, "wb") as handle:
         writer.write(handle)
     return len(writer.pages)
+
+
+# Compression levels: name, who it is for, sharpest picture kept (dots per inch on the page), JPEG quality.
+LEVELS = {
+    "small": ("Smallest", "for email and reading on screen", 100, 50),
+    "balanced": ("Balanced", "a good default", 150, 70),
+    "best": ("Best quality", "for printing", 220, 85),
+}
+PLAIN_COLORS = ("/DeviceRGB", "/DeviceGray", "/CalRGB", "/CalGray", "/ICCBased")
+
+
+def shrink_picture(picture, longest, quality):
+    """Scale one picture inside a PDF down to at most `longest` pixels and re-save it as a JPEG, if that is smaller.
+
+    Pictures that could come out looking different are left exactly as they are: ones with transparency,
+    unusual colours (CMYK, spot colours, palettes) or only black and white.
+    """
+    stored = picture.indirect_reference.get_object()
+    colors = stored["/ColorSpace"] if "/ColorSpace" in stored else None
+    colors = colors[0].get_object() if isinstance(colors, list) else colors
+    if any(key in stored for key in ("/SMask", "/Mask", "/Decode")) or stored.get("/ImageMask") or colors not in PLAIN_COLORS:
+        return
+    image = picture.image
+    if image is None or image.mode not in ("RGB", "L") or max(image.size) < 32:
+        return
+    scale = min(1.0, longest / max(image.size))
+    if scale < 1:
+        image = image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.LANCZOS)
+    trial = io.BytesIO()
+    image.save(trial, "JPEG", quality=quality)
+    if trial.tell() < len(getattr(stored, "_data", b"")):
+        picture.replace(image, quality=quality)
+
+
+def compress_pdf(path, out, level, progress=lambda page, pages: None):
+    """Write a smaller copy of a PDF. Text and drawings are untouched; pictures are scaled down and re-saved.
+
+    Returns False, and writes nothing, when the copy would not be smaller than the original.
+    """
+    _, _, dpi, quality = LEVELS[level]
+    writer = PdfWriter(clone_from=path)
+    seen = set()
+    for number, page in enumerate(writer.pages, 1):
+        progress(number, len(writer.pages))
+        longest = max(float(page.mediabox.width), float(page.mediabox.height)) / 72 * dpi
+        for picture in page.images:
+            reference = picture.indirect_reference
+            if reference is None or reference.idnum in seen:  # drawn inline, or shared with an earlier page
+                continue
+            seen.add(reference.idnum)
+            try:
+                shrink_picture(picture, longest, quality)
+            except Exception:
+                pass  # a picture that cannot be read stays as it is
+        page.compress_content_streams()
+    writer.compress_identical_objects()
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    if buffer.tell() >= os.path.getsize(path):
+        return False
+    with open(out, "wb") as handle:
+        handle.write(buffer.getvalue())
+    return True
+
+
+def file_size(count):
+    for unit in ("bytes", "KB", "MB"):
+        if count < 1024 or unit == "MB":
+            return f"{count:.0f} {unit}" if unit == "bytes" else f"{count:.1f} {unit}"
+        count /= 1024
 
 
 def page_size(width, height, dpi):
@@ -253,6 +325,38 @@ class NameScreen(ModalScreen):
         self.dismiss(None)
 
 
+class CompressScreen(ModalScreen):
+    """Asks how small to make the PDFs."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label("How small?", id="dialog-title")
+            yield OptionList(*(Option(f"{name:<14}{who}", id=key) for key, (name, who, _, _) in LEVELS.items()),
+                             id="levels")
+            yield Label("Pictures are scaled down and re-saved; text stays sharp.\n"
+                        "Saved as new files; your originals are not changed.", id="dialog-hint")
+            with Horizontal(id="dialog-buttons"):
+                yield Button("Compress", variant="warning", id="ok")
+                yield Button("Cancel", id="cancel")
+
+    def on_mount(self):
+        levels = self.query_one(OptionList)
+        levels.highlighted = list(LEVELS).index("balanced")
+        levels.focus()
+
+    def on_option_list_option_selected(self, event):
+        self.dismiss(event.option.id)
+
+    def on_button_pressed(self, event):
+        levels = self.query_one(OptionList)
+        self.dismiss(list(LEVELS)[levels.highlighted or 0] if event.button.id == "ok" else None)
+
+    def action_cancel(self):
+        self.dismiss(None)
+
+
 class AnythingPdf(App):
     TITLE = "Anything PDF"
     ENABLE_COMMAND_PALETTE = False
@@ -266,23 +370,25 @@ class AnythingPdf(App):
     #table { height: 1fr; border: round $accent; }
     #status { height: auto; min-height: 1; margin-top: 1; }
     #buttons { height: 3; margin-top: 1; }
-    #buttons Button { margin-right: 1; min-width: 11; }
+    #buttons Button { margin-right: 1; min-width: 9; }
     #gap { width: 1fr; }
     #merge { margin-right: 0; }
-    NameScreen { align: center middle; background: $background 60%; }
+    NameScreen, CompressScreen { align: center middle; background: $background 60%; }
     #dialog { width: 64; height: auto; padding: 1 2; border: round $accent; background: $surface; }
     #dialog-title { text-style: bold; margin-bottom: 1; }
     #dialog-hint { color: $text-muted; margin: 1 0; }
     #dialog-buttons { height: 3; }
     #dialog-buttons Button { margin-right: 1; }
+    #levels { height: auto; border: round $accent 50%; }
     """
     BINDINGS = [
         Binding("enter,m", "merge", "Merge", key_display="enter"),
         Binding("i", "convert", "Convert"),
-        Binding("shift+up,u", "move(-1)", "Up", key_display="shift+↑"),
-        Binding("shift+down,d", "move(1)", "Down", key_display="shift+↓"),
+        Binding("z", "compress", "Compress"),
+        Binding("u,shift+up", "move(-1)", "Up", key_display="u"),
+        Binding("d,shift+down", "move(1)", "Down", key_display="d"),
         Binding("delete,backspace,x", "remove", "Remove", key_display="del"),
-        Binding("c", "clear", "Clear all"),
+        Binding("c", "clear", "Clear"),
         Binding("o", "open_folder", "Open folder", show=False),
         Binding("q,escape", "quit", "Quit", key_display="q"),
     ]
@@ -292,15 +398,17 @@ class AnythingPdf(App):
         self.files = []  # (path, page count)
         self.initial = list(initial)
         self.last_saved = None
+        self.busy = False  # True while PDFs are being compressed in the background
 
     def compose(self) -> ComposeResult:
         with Vertical(id="main"):
             yield Static("Anything PDF", id="title")
-            yield Static("Merge PDFs and images into one PDF, or give each image a PDF of its own.", id="subtitle")
+            yield Static("Merge files into one PDF, turn images into PDFs, or make PDFs smaller.", id="subtitle")
             yield Static(
                 "[b]Drag PDFs or images into this window[/b]\n\n"
                 "Merge combines everything into one PDF, in the order shown.\n"
-                "Convert turns each image into its own PDF.",
+                "Convert turns each image into its own PDF.\n"
+                "Compress makes each PDF smaller.",
                 id="drop",
             )
             yield DataTable(id="table", cursor_type="row", zebra_stripes=True)
@@ -312,6 +420,7 @@ class AnythingPdf(App):
                 yield Button("Clear all", id="clear")
                 yield Static(id="gap")
                 yield Button("Convert", id="convert", variant="primary")
+                yield Button("Compress", id="compress", variant="warning")
                 yield Button("Merge", id="merge", variant="success")
         yield Footer()
 
@@ -323,7 +432,7 @@ class AnythingPdf(App):
 
     # ---- drag and drop: terminals deliver dropped files as pasted paths ----
     def on_paste(self, event: events.Paste):
-        if isinstance(self.screen, NameScreen):
+        if self.busy or isinstance(self.screen, ModalScreen):
             return
         self.last_saved = None
         self.show(self.add(parse_dropped(event.text)), cursor=len(self.files) - 1)
@@ -362,9 +471,10 @@ class AnythingPdf(App):
                    f"{total} page{'s' if total != 1 else ''}. Drag in more any time.[/]") if has else ""
         self.query_one("#status").update(message or summary)
         for name in ("up", "down", "remove", "clear"):
-            self.query_one(f"#{name}").disabled = not has
-        self.query_one("#convert").disabled = not self.images()
-        self.query_one("#merge").disabled = not self.ready()
+            self.query_one(f"#{name}").disabled = self.busy or not has
+        self.query_one("#convert").disabled = self.busy or not self.images()
+        self.query_one("#compress").disabled = self.busy or not self.pdfs()
+        self.query_one("#merge").disabled = self.busy or not self.ready()
 
     def ready(self):
         """Two or more files can be merged; a single image can be saved as a PDF on its own."""
@@ -372,6 +482,9 @@ class AnythingPdf(App):
 
     def images(self):
         return [path for path, _ in self.files if is_image(path)]
+
+    def pdfs(self):
+        return [path for path, _ in self.files if not is_image(path)]
 
     @staticmethod
     def short(folder):
@@ -382,7 +495,7 @@ class AnythingPdf(App):
     def on_button_pressed(self, event):
         actions = {"up": lambda: self.action_move(-1), "down": lambda: self.action_move(1),
                    "remove": self.action_remove, "clear": self.action_clear,
-                   "convert": self.action_convert, "merge": self.action_merge}
+                   "convert": self.action_convert, "compress": self.action_compress, "merge": self.action_merge}
         if event.button.id in actions:
             actions[event.button.id]()
 
@@ -390,6 +503,8 @@ class AnythingPdf(App):
         self.action_merge()
 
     def action_move(self, step):
+        if self.busy:
+            return
         row = self.query_one(DataTable).cursor_row
         target = row + step
         if self.files and 0 <= target < len(self.files):
@@ -397,16 +512,22 @@ class AnythingPdf(App):
             self.show(cursor=target)
 
     def action_remove(self):
+        if self.busy:
+            return
         if self.files:
             row = self.query_one(DataTable).cursor_row
             name = os.path.basename(self.files.pop(row)[0])
             self.show(f"Removed {name}.", cursor=row)
 
     def action_clear(self):
+        if self.busy:
+            return
         self.files = []
         self.show()
 
     def action_merge(self):
+        if self.busy:
+            return
         if not self.ready():
             self.show("[yellow]Add at least two files to merge.[/]")
             return
@@ -432,6 +553,8 @@ class AnythingPdf(App):
 
     def action_convert(self):
         """Give every image in the list a PDF of its own, saved beside the image. PDFs in the list are left alone."""
+        if self.busy:
+            return
         if not self.images():
             self.show("[yellow]Add an image to convert.[/]")
             return
@@ -456,6 +579,70 @@ class AnythingPdf(App):
             notes.append("[red]Not converted: " + ", ".join(failed) + "[/]")
         if saved:
             self.last_saved = saved[0][1]
+            notes.append("[dim]Press o to open the folder, or drag in more files.[/]")
+        self.show("\n".join(notes))
+
+    def action_compress(self):
+        """Save a smaller copy of every PDF in the list, beside the original. Images in the list are left alone."""
+        if self.busy:
+            return
+        if not self.pdfs():
+            self.show("[yellow]Add a PDF to compress.[/]")
+            return
+        self.push_screen(CompressScreen(), self.start_compressing)
+
+    def start_compressing(self, level):
+        if level is None:
+            return
+        self.busy = True
+        self.show("[dim]Compressing...[/]")
+        paths = self.pdfs()
+        self.run_worker(lambda: self.compress_all(paths, level), thread=True)
+
+    def compress_all(self, paths, level):
+        """Runs in the background so the window stays responsive; big scans can take a while."""
+        worker = get_current_worker()
+        saved, unchanged, failed = [], [], []
+        for path in paths:
+            name = os.path.basename(path)
+
+            def progress(page, pages, name=name):
+                if worker.is_cancelled:
+                    raise InterruptedError
+                self.call_from_thread(self.query_one("#status").update, f"[dim]Compressing {name}: page {page} of {pages}...[/]")
+
+            out = free_name(os.path.splitext(path)[0] + " (compressed).pdf")
+            try:
+                if compress_pdf(path, out, level, progress):
+                    saved.append((path, out))
+                else:
+                    unchanged.append(path)
+            except InterruptedError:
+                return
+            except Exception as error:
+                failed.append(f"{name} ({error})")
+        self.call_from_thread(self.compressed, saved, unchanged, failed)
+
+    def compressed(self, saved, unchanged, failed):
+        self.busy = False
+        done = {path for path, _ in saved} | set(unchanged)
+        self.files = [(path, pages) for path, pages in self.files if path not in done]
+        notes = []
+        if saved:
+            before = sum(os.path.getsize(path) for path, _ in saved)
+            after = sum(os.path.getsize(out) for _, out in saved)
+            what = os.path.basename(saved[0][0]) if len(saved) == 1 else f"{len(saved)} PDFs"
+            notes.append(f"[green]✓ {what}: {file_size(before)} to {file_size(after)}, "
+                         f"{round(100 * (1 - after / before))}% smaller[/]")
+            notes.append(f"[green]Saved as {self.short(saved[0][1])}[/]" if len(saved) == 1 else
+                         "[green]Each saved beside its original, with (compressed) in the name[/]")
+            self.last_saved = saved[0][1]
+        if unchanged:
+            notes.append("[yellow]Already as small as this setting gets: "
+                         + ", ".join(os.path.basename(path) for path in unchanged) + "[/]")
+        if failed:
+            notes.append("[red]Not compressed: " + ", ".join(failed) + "[/]")
+        if saved:
             notes.append("[dim]Press o to open the folder, or drag in more files.[/]")
         self.show("\n".join(notes))
 
